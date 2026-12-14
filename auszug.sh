@@ -12,24 +12,47 @@ osmium --version | head -1
 df -h . | tail -1
 free -g | head -2
 
-echo "== Download (Geofabrik): $REGION"
 quelle="https://download.geofabrik.de/${REGION}-latest.osm.pbf"
-# Abgebrochene Übertragungen setzen dort fort, wo sie standen (-C -). Fortschritt alle paar Sekunden,
-# damit der Bau-Server einen langsamen Download nicht für hängend hält.
-for versuch in 1 2 3 4 5; do
-  curl -fSL --no-progress-meter -C - -A 'adressreferenz-osm (https://github.com/bobbykr/adressreferenz-osm)' \
-    -o region.osm.pbf "$quelle" & lader=$!
-  while kill -0 "$lader" 2>/dev/null; do sleep 20; kill -0 "$lader" 2>/dev/null && echo "  … $(du -h region.osm.pbf 2>/dev/null | cut -f1)"; done
-  wait "$lader" && break
-  [ "$versuch" = 5 ] && { echo "Download fünfmal abgebrochen" >&2; exit 1; }
-  echo "Download abgebrochen (Versuch $versuch), setze fort …"; sleep 30
-done
-# Für Deutschland gibt es keine -latest.md5 (nur Monatsstände); dann schützen die zlib-Prüfsummen
-# der PBF-Blöcke – osmium bricht bei kaputter Datei ab.
-if curl -fsSL --retry 3 -o region.osm.pbf.md5 "${quelle}.md5"; then
-  echo "$(cut -d' ' -f1 region.osm.pbf.md5)  region.osm.pbf" | md5sum -c -
-else
-  echo "Keine MD5-Datei für ${REGION}, Prüfung über osmium"
+cache_genutzt=0
+if [ "$REGION" = "europe/germany" ] && [ -n "${OSM_CACHE_DIR:-}" ] && [ -d "$OSM_CACHE_DIR" ] && [ ! -L "$OSM_CACHE_DIR" ]; then
+  cache_pbf="$OSM_CACHE_DIR/germany-latest.osm.pbf"
+  cache_md5="$OSM_CACHE_DIR/germany-latest.osm.pbf.md5"
+  max_alter_s=$(( ${OSM_CACHE_MAX_TAGE:-6} * 86400 ))
+  if [ -f "$cache_pbf" ] && [ ! -L "$cache_pbf" ] && [ -f "$cache_md5" ] && [ ! -L "$cache_md5" ]; then
+    alter_s=$(( $(date +%s) - $(stat -c %Y "$cache_pbf") ))
+    soll_md5=$(awk 'NR==1{print tolower($1)}' "$cache_md5" 2>/dev/null || true)
+    if [ "$alter_s" -ge 0 ] && [ "$alter_s" -le "$max_alter_s" ] && [[ "$soll_md5" =~ ^[0-9a-f]{32}$ ]]; then
+      echo "== Cache ($OSM_CACHE_DIR, Alter $((alter_s / 3600)) h): $REGION"
+      if cp -- "$cache_pbf" region.osm.pbf && cp -- "$cache_md5" region.osm.pbf.md5 \
+        && printf '%s  region.osm.pbf\n' "$soll_md5" | md5sum -c -; then
+        cache_genutzt=1
+      else
+        echo "Cache-Übernahme oder MD5-Prüfung fehlgeschlagen – falle auf Geofabrik-Download zurück" >&2
+        rm -f region.osm.pbf region.osm.pbf.md5
+      fi
+    else
+      echo "Cache übersprungen (Alter ${alter_s}s, Grenze ${max_alter_s}s) – lade von Geofabrik"
+    fi
+  fi
+fi
+
+if [ "$cache_genutzt" -ne 1 ]; then
+  echo "== Download (Geofabrik): $REGION"
+  # Abgebrochene Übertragungen setzen dort fort, wo sie standen (-C -). Fortschritt alle paar Sekunden,
+  # damit der Bau-Server einen langsamen Download nicht für hängend hält.
+  for versuch in 1 2 3 4 5; do
+    curl -fSL --no-progress-meter -C - -A 'adressreferenz-osm (https://github.com/bobbykr/adressreferenz-osm)' \
+      -o region.osm.pbf "$quelle" & lader=$!
+    while kill -0 "$lader" 2>/dev/null; do sleep 20; kill -0 "$lader" 2>/dev/null && echo "  … $(du -h region.osm.pbf 2>/dev/null | cut -f1)"; done
+    wait "$lader" && break
+    [ "$versuch" = 5 ] && { echo "Download fünfmal abgebrochen" >&2; exit 1; }
+    echo "Download abgebrochen (Versuch $versuch), setze fort …"; sleep 30
+  done
+  if curl -fsSL --retry 3 -o region.osm.pbf.md5 "${quelle}.md5"; then
+    echo "$(cut -d' ' -f1 region.osm.pbf.md5)  region.osm.pbf" | md5sum -c -
+  else
+    echo "Keine MD5-Datei für ${REGION}, Prüfung über osmium"
+  fi
 fi
 osmium fileinfo -g header.option.osmosis_replication_timestamp region.osm.pbf > osm-stand.txt || echo unbekannt > osm-stand.txt
 ls -la region.osm.pbf
